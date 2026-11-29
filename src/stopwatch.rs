@@ -11,6 +11,13 @@ impl Stopwatch {
         Self::default()
     }
 
+    pub fn from_elapsed(elapsed: Duration) -> Self {
+        Self {
+            started_at: None,
+            accumulated: elapsed,
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.started_at.is_some()
     }
@@ -102,5 +109,24 @@ mod tests {
             Stopwatch::format_duration(Duration::from_millis(60_009)),
             "00:01:00.00"
         );
+    }
+
+    #[test]
+    fn restores_paused_elapsed_time_and_resumes_from_it() {
+        let saved = Duration::from_millis(90_250);
+        let mut stopwatch = Stopwatch::from_elapsed(saved);
+
+        assert!(!stopwatch.is_running());
+        assert_eq!(stopwatch.elapsed(), saved);
+        assert_eq!(stopwatch.formatted(), "00:01:30.25");
+
+        stopwatch.toggle();
+        thread::sleep(Duration::from_millis(15));
+        assert!(stopwatch.is_running());
+        assert!(stopwatch.elapsed() >= saved + Duration::from_millis(10));
+
+        stopwatch.reset();
+        assert!(!stopwatch.is_running());
+        assert!(stopwatch.elapsed().is_zero());
     }
 }

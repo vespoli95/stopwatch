@@ -2,9 +2,11 @@
 
 mod native_windows;
 mod sheets;
+mod state;
 mod stopwatch;
 mod updater;
 
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use eframe::egui::{
 };
 
 use sheets::{APPS_SCRIPT_SOURCE, SendReceipt, SheetsConfig, StopwatchSnapshot};
+use state::AppState;
 use stopwatch::Stopwatch;
 use updater::{InstallError, Release, UpdateState};
 
@@ -45,16 +48,34 @@ fn load_app_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
 }
 
-fn main() -> eframe::Result<()> {
+fn build_viewport(pinned: bool) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
-        .with_inner_size(UNPINNED_SIZE)
-        .with_min_inner_size([400.0, 300.0])
-        .with_resizable(true)
         .with_transparent(true);
+    if pinned {
+        viewport = viewport
+            .with_inner_size(PINNED_SIZE)
+            .with_min_inner_size(PINNED_SIZE)
+            .with_max_inner_size(PINNED_SIZE)
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_always_on_top();
+    } else {
+        viewport = viewport
+            .with_inner_size(UNPINNED_SIZE)
+            .with_min_inner_size([400.0, 300.0])
+            .with_resizable(true);
+    }
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
+    viewport
+}
+
+fn main() -> eframe::Result<()> {
+    let initial_state = state::load_state().unwrap_or_default();
+    let state_path = state::state_path().ok();
+    let viewport = build_viewport(initial_state.pinned);
 
     let options = eframe::NativeOptions {
         viewport,
@@ -67,7 +88,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|creation_context| {
             native_windows::apply_window_icon(creation_context);
             StopwatchApp::apply_theme(&creation_context.egui_ctx);
-            Ok(Box::new(StopwatchApp::new()))
+            Ok(Box::new(StopwatchApp::new(initial_state, state_path)))
         }),
     )
 }
@@ -91,6 +112,7 @@ enum SheetsStatus {
 struct StopwatchApp {
     stopwatch: Stopwatch,
     pinned: bool,
+    state_path: Option<PathBuf>,
     release: Option<Release>,
     update_state: UpdateState,
     update_rx: Option<mpsc::Receiver<Result<Release, String>>>,
@@ -114,6 +136,7 @@ impl Default for StopwatchApp {
         Self {
             stopwatch: Stopwatch::new(),
             pinned: false,
+            state_path: None,
             release: None,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -135,8 +158,18 @@ impl Default for StopwatchApp {
 }
 
 impl StopwatchApp {
-    fn new() -> Self {
-        let mut app = Self::default();
+    fn from_state(initial_state: AppState, state_path: Option<PathBuf>) -> Self {
+        Self {
+            stopwatch: Stopwatch::from_elapsed(initial_state.elapsed()),
+            pinned: initial_state.pinned,
+            pending_pin_position_frames: if initial_state.pinned { 3 } else { 0 },
+            state_path,
+            ..Self::default()
+        }
+    }
+
+    fn new(initial_state: AppState, state_path: Option<PathBuf>) -> Self {
+        let mut app = Self::from_state(initial_state, state_path);
         match sheets::load_config() {
             Ok(config) => {
                 app.sheets_url_draft = config.webhook_url.clone();
@@ -148,6 +181,16 @@ impl StopwatchApp {
             }
         }
         app
+    }
+
+    fn current_state(&self) -> AppState {
+        AppState::capture(self.stopwatch.elapsed(), self.pinned)
+    }
+
+    fn save_state(&self) {
+        if let Some(path) = &self.state_path {
+            let _ = state::save_state_to(path, &self.current_state());
+        }
     }
     fn apply_theme(ctx: &egui::Context) {
         let mut visuals = egui::Visuals::dark();
@@ -1223,6 +1266,10 @@ impl eframe::App for StopwatchApp {
 
         let _ = self.show_ui(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_state();
+    }
 }
 
 #[cfg(test)]
@@ -1727,5 +1774,65 @@ mod tests {
                 "missing {expected}x{expected} frame in assets/icon.ico: {sizes:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_viewport_configures_pinned_and_unpinned_windows() {
+        let unpinned = build_viewport(false);
+        assert_eq!(unpinned.inner_size, Some(Vec2::from(UNPINNED_SIZE)));
+        assert_eq!(unpinned.min_inner_size, Some(Vec2::new(400.0, 300.0)));
+        assert_eq!(unpinned.max_inner_size, None);
+        assert_eq!(unpinned.resizable, Some(true));
+        assert_eq!(unpinned.decorations, None);
+        assert_eq!(unpinned.window_level, None);
+        assert_eq!(unpinned.transparent, Some(true));
+
+        let pinned = build_viewport(true);
+        assert_eq!(pinned.inner_size, Some(Vec2::from(PINNED_SIZE)));
+        assert_eq!(pinned.min_inner_size, Some(Vec2::from(PINNED_SIZE)));
+        assert_eq!(pinned.max_inner_size, Some(Vec2::from(PINNED_SIZE)));
+        assert_eq!(pinned.resizable, Some(false));
+        assert_eq!(pinned.decorations, Some(false));
+        assert_eq!(pinned.window_level, Some(WindowLevel::AlwaysOnTop));
+        assert_eq!(pinned.transparent, Some(true));
+    }
+
+    #[test]
+    fn on_exit_saves_running_stopwatch_and_pinned_state_and_restores_paused() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stopwatch-app-state-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let state_file = temp_dir.join("state.json");
+
+        let mut app = StopwatchApp::from_state(AppState::default(), Some(state_file.clone()));
+        app.stopwatch.toggle();
+        std::thread::sleep(Duration::from_millis(25));
+        app.pinned = true;
+
+        app.on_exit(None);
+
+        let loaded = state::load_state_from(&state_file).unwrap();
+        assert!(loaded.pinned);
+        assert!(loaded.elapsed_ms >= 15);
+
+        let mut restored = StopwatchApp::from_state(loaded.clone(), Some(state_file.clone()));
+        assert!(!restored.stopwatch.is_running());
+        assert_eq!(restored.stopwatch.elapsed(), loaded.elapsed());
+        assert!(restored.pinned);
+        assert_eq!(restored.pending_pin_position_frames, 3);
+
+        restored.stopwatch.reset();
+        restored.pinned = false;
+        restored.on_exit(None);
+
+        let cleared = state::load_state_from(&state_file).unwrap();
+        assert_eq!(cleared.elapsed_ms, 0);
+        assert!(!cleared.pinned);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

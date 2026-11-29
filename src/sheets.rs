@@ -145,56 +145,7 @@ pub fn validate_webhook_url(raw_url: &str) -> Result<String, String> {
 }
 
 pub fn config_path() -> Result<PathBuf, String> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|val| !val.is_empty()) {
-            return Ok(PathBuf::from(appdata)
-                .join("Stopwatch")
-                .join("sheets.json"));
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|val| !val.is_empty()) {
-            return Ok(PathBuf::from(profile)
-                .join(".config")
-                .join("stopwatch")
-                .join("sheets.json"));
-        }
-        return Err("Could not determine the configuration directory.".to_owned());
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        return std::env::var_os("HOME")
-            .filter(|val| !val.is_empty())
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Stopwatch")
-                    .join("sheets.json")
-            })
-            .ok_or_else(|| "Could not determine the configuration directory.".to_owned());
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|val| !val.is_empty()) {
-            return Ok(PathBuf::from(xdg).join("stopwatch").join("sheets.json"));
-        }
-        return std::env::var_os("HOME")
-            .filter(|val| !val.is_empty())
-            .map(|home| {
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("stopwatch")
-                    .join("sheets.json")
-            })
-            .ok_or_else(|| "Could not determine the configuration directory.".to_owned());
-    }
-
-    #[cfg(not(any(target_os = "windows", unix)))]
-    {
-        Err("Could not determine the configuration directory.".to_owned())
-    }
+    crate::state::config_dir().map(|dir| dir.join("sheets.json"))
 }
 
 pub fn load_config() -> Result<SheetsConfig, String> {
