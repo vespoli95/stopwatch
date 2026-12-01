@@ -11,13 +11,16 @@ pub struct AppState {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_size: Option<[u32; 2]>,
 }
 
 impl AppState {
-    pub fn capture(elapsed: Duration, pinned: bool) -> Self {
+    pub fn capture(elapsed: Duration, pinned: bool, pinned_size: Option<[u32; 2]>) -> Self {
         Self {
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             pinned,
+            pinned_size,
         }
     }
 
@@ -155,6 +158,7 @@ mod tests {
         let state = AppState {
             elapsed_ms: 90_250,
             pinned: true,
+            pinned_size: Some([240, 140]),
         };
         save_state_to(&path, &state).unwrap();
         assert_eq!(load_state_from(&path).unwrap(), state);
@@ -165,6 +169,17 @@ mod tests {
             AppState {
                 elapsed_ms: 5_000,
                 pinned: false,
+                pinned_size: None,
+            }
+        );
+
+        fs::write(&path, r#"{"elapsed_ms": 5000, "pinned": true}"#).unwrap();
+        assert_eq!(
+            load_state_from(&path).unwrap(),
+            AppState {
+                elapsed_ms: 5_000,
+                pinned: true,
+                pinned_size: None,
             }
         );
 
@@ -179,9 +194,10 @@ mod tests {
     #[test]
     fn capture_and_elapsed_round_trip() {
         let elapsed = Duration::from_millis(123_456);
-        let state = AppState::capture(elapsed, true);
+        let state = AppState::capture(elapsed, true, Some([220, 130]));
         assert_eq!(state.elapsed_ms, 123_456);
         assert!(state.pinned);
+        assert_eq!(state.pinned_size, Some([220, 130]));
         assert_eq!(state.elapsed(), elapsed);
     }
 }

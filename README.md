@@ -45,9 +45,9 @@ that row; otherwise it appends a new row.
    Stopwatch, click **Save**, and click **Test**.
 
 Settings are stored locally in `%APPDATA%\Stopwatch\sheets.json` on Windows or
-`~/.config/stopwatch/sheets.json` on Linux. Stopwatch elapsed time and pinned mode
-are automatically saved on close (reopening paused at the saved time) to
-`state.json` in the same directory.
+`~/.config/stopwatch/sheets.json` on Linux. Stopwatch elapsed time, pinned mode,
+and pinned window size are automatically saved on close (reopening paused at the
+saved time) to `state.json` in the same directory.
 
 ## Windows download
 

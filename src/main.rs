@@ -8,11 +8,11 @@ mod updater;
 
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2,
-    ViewportCommand, WindowLevel,
+    self, Align, Button, Color32, CornerRadius, CursorIcon, Direction, Frame, Layout, Margin,
+    RichText, Stroke, Vec2, ViewportCommand, WindowLevel, viewport::ResizeDirection,
 };
 
 use sheets::{APPS_SCRIPT_SOURCE, SendReceipt, SheetsConfig, StopwatchSnapshot};
@@ -34,9 +34,11 @@ const TEXT: Color32 = Color32::from_rgb(235, 241, 249);
 const MUTED_TEXT: Color32 = Color32::from_rgb(215, 225, 238);
 const SUCCESS_TEXT: Color32 = Color32::from_rgb(134, 214, 165);
 const ERROR_TEXT: Color32 = Color32::from_rgb(244, 143, 143);
-const PINNED_SIZE: [f32; 2] = [256.0, 150.0];
-const PINNED_MARGIN: i8 = 12;
-const PINNED_CORNER_RADIUS: u8 = 18;
+const PINNED_DEFAULT_SIZE: [f32; 2] = [208.0, 118.0];
+const PINNED_MIN_SIZE: [f32; 2] = [176.0, 100.0];
+const PINNED_MAX_SIZE: [f32; 2] = [560.0, 340.0];
+const PINNED_RESIZE_CORNER_HIT: f32 = 14.0;
+const PINNED_SIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const BORDER_STROKE_COLOR: Color32 = Color32::from_rgb(73, 98, 130);
 const CHROME_STROKE_COLOR: Color32 = Color32::from_rgb(63, 86, 116);
 const UNPINNED_SIZE: [f32; 2] = [560.0, 520.0];
@@ -44,20 +46,111 @@ const TIMER_REFRESH_INTERVAL: Duration = Duration::from_millis(47);
 const PINNED_TIMER_REFRESH_INTERVAL: Duration = Duration::from_millis(63);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+fn clamp_pinned_size(size: [f32; 2]) -> [f32; 2] {
+    if !size[0].is_finite() || !size[1].is_finite() {
+        return PINNED_DEFAULT_SIZE;
+    }
+    [
+        size[0].clamp(PINNED_MIN_SIZE[0], PINNED_MAX_SIZE[0]).round(),
+        size[1].clamp(PINNED_MIN_SIZE[1], PINNED_MAX_SIZE[1]).round(),
+    ]
+}
+
+fn resolved_pinned_size(saved: Option<[u32; 2]>) -> [f32; 2] {
+    match saved {
+        Some([w, h]) => clamp_pinned_size([w as f32, h as f32]),
+        None => PINNED_DEFAULT_SIZE,
+    }
+}
+
+struct PinnedLayout {
+    margin: f32,
+    corner_radius: u8,
+    inner_w: f32,
+    chrome_btn_w: f32,
+    chrome_btn_h: f32,
+    chrome_icon_size: f32,
+    chrome_spacing: f32,
+    chrome_radius: u8,
+    status_font_size: f32,
+    controls_h: f32,
+    controls_spacing: f32,
+    controls_radius: u8,
+    start_w: f32,
+    reset_w: f32,
+    sheet_w: f32,
+    controls_icon_size: f32,
+    sheet_font_size: f32,
+    middle_h: f32,
+    timer_font_size: f32,
+}
+
+impl PinnedLayout {
+    fn from_size(size: Vec2) -> Self {
+        let scale = (size.x / PINNED_DEFAULT_SIZE[0])
+            .min(size.y / PINNED_DEFAULT_SIZE[1])
+            .clamp(0.75, 2.5);
+        let margin = (9.0 * scale).clamp(8.0, 18.0).round();
+        let corner_radius = (14.0 * scale).clamp(12.0, 22.0).round() as u8;
+        let inner_w = (size.x - 2.0 * margin).max(1.0);
+        let inner_h = (size.y - 2.0 * margin).max(1.0);
+        let chrome_btn_w = (24.0 * scale).clamp(21.0, 38.0).round();
+        let chrome_btn_h = (22.0 * scale).clamp(19.0, 34.0).round();
+        let chrome_icon_size = (11.5 * scale).clamp(10.0, 18.0);
+        let chrome_spacing = (4.0 * scale).clamp(3.0, 8.0).round();
+        let chrome_radius = (6.0 * scale).clamp(5.0, 10.0).round() as u8;
+        let status_font_size = (11.5 * scale).clamp(10.5, 16.0);
+        let controls_h = (30.0 * scale).clamp(24.0, 54.0).round();
+        let controls_spacing = (6.0 * scale).clamp(4.0, 12.0).round();
+        let controls_radius = (9.0 * scale).clamp(7.0, 14.0).round() as u8;
+        let avail_btns_w = (inner_w - 2.0 * controls_spacing).max(60.0);
+        let sheet_w = (avail_btns_w * 0.40).round();
+        let reset_w = (avail_btns_w * 0.25).round();
+        let start_w = (avail_btns_w - sheet_w - reset_w).max(20.0);
+        let controls_icon_size = (controls_h * 0.48).clamp(12.0, 24.0);
+        let sheet_font_size = (controls_h * 0.40).min(sheet_w / 5.0).clamp(10.5, 18.0);
+        let middle_h = (inner_h - chrome_btn_h - controls_h).max(16.0);
+        let timer_font_size = (inner_w / 7.0).min(middle_h * 0.62).clamp(16.0, 72.0);
+
+        Self {
+            margin,
+            corner_radius,
+            inner_w,
+            chrome_btn_w,
+            chrome_btn_h,
+            chrome_icon_size,
+            chrome_spacing,
+            chrome_radius,
+            status_font_size,
+            controls_h,
+            controls_spacing,
+            controls_radius,
+            start_w,
+            reset_w,
+            sheet_w,
+            controls_icon_size,
+            sheet_font_size,
+            middle_h,
+            timer_font_size,
+        }
+    }
+}
+
 fn load_app_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
 }
 
-fn build_viewport(pinned: bool) -> egui::ViewportBuilder {
+fn build_viewport(pinned: bool, pinned_size: [f32; 2]) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_transparent(true);
     if pinned {
+        let size = clamp_pinned_size(pinned_size);
         viewport = viewport
-            .with_inner_size(PINNED_SIZE)
-            .with_min_inner_size(PINNED_SIZE)
-            .with_max_inner_size(PINNED_SIZE)
-            .with_resizable(false)
+            .with_inner_size(size)
+            .with_min_inner_size(PINNED_MIN_SIZE)
+            .with_max_inner_size(PINNED_MAX_SIZE)
+            .with_resizable(true)
             .with_decorations(false)
             .with_always_on_top();
     } else {
@@ -74,8 +167,9 @@ fn build_viewport(pinned: bool) -> egui::ViewportBuilder {
 
 fn main() -> eframe::Result<()> {
     let initial_state = state::load_state().unwrap_or_default();
+    let initial_pinned_size = resolved_pinned_size(initial_state.pinned_size);
     let state_path = state::state_path().ok();
-    let viewport = build_viewport(initial_state.pinned);
+    let viewport = build_viewport(initial_state.pinned, initial_pinned_size);
 
     let options = eframe::NativeOptions {
         viewport,
@@ -112,6 +206,7 @@ enum SheetsStatus {
 struct StopwatchApp {
     stopwatch: Stopwatch,
     pinned: bool,
+    pinned_size: [f32; 2],
     state_path: Option<PathBuf>,
     release: Option<Release>,
     update_state: UpdateState,
@@ -119,6 +214,9 @@ struct StopwatchApp {
     install_rx: Option<mpsc::Receiver<Result<(), InstallError>>>,
     launch_update_checked: bool,
     pending_pin_position_frames: u8,
+    pending_pinned_size_frames: u8,
+    pinned_size_dirty: bool,
+    last_pinned_resize_at: Option<Instant>,
     background_drag_eligible: bool,
     background_drag_started: bool,
     sheets_config: SheetsConfig,
@@ -136,6 +234,7 @@ impl Default for StopwatchApp {
         Self {
             stopwatch: Stopwatch::new(),
             pinned: false,
+            pinned_size: PINNED_DEFAULT_SIZE,
             state_path: None,
             release: None,
             update_state: UpdateState::Idle,
@@ -143,6 +242,9 @@ impl Default for StopwatchApp {
             install_rx: None,
             launch_update_checked: false,
             pending_pin_position_frames: 0,
+            pending_pinned_size_frames: 0,
+            pinned_size_dirty: false,
+            last_pinned_resize_at: None,
             background_drag_eligible: false,
             background_drag_started: false,
             sheets_config: SheetsConfig::default(),
@@ -162,6 +264,7 @@ impl StopwatchApp {
         Self {
             stopwatch: Stopwatch::from_elapsed(initial_state.elapsed()),
             pinned: initial_state.pinned,
+            pinned_size: resolved_pinned_size(initial_state.pinned_size),
             pending_pin_position_frames: if initial_state.pinned { 3 } else { 0 },
             state_path,
             ..Self::default()
@@ -184,12 +287,62 @@ impl StopwatchApp {
     }
 
     fn current_state(&self) -> AppState {
-        AppState::capture(self.stopwatch.elapsed(), self.pinned)
+        let [w, h] = clamp_pinned_size(self.pinned_size);
+        AppState::capture(
+            self.stopwatch.elapsed(),
+            self.pinned,
+            Some([w.round() as u32, h.round() as u32]),
+        )
     }
 
     fn save_state(&self) {
         if let Some(path) = &self.state_path {
             let _ = state::save_state_to(path, &self.current_state());
+        }
+    }
+
+    fn sync_pinned_size(&mut self, ctx: &egui::Context) {
+        if !self.pinned {
+            return;
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let size = ctx.screen_rect().size();
+        if minimized || size.x < 50.0 || size.y < 50.0 {
+            return;
+        }
+        if self.pending_pinned_size_frames > 0 {
+            if (size.x - self.pinned_size[0]).abs() <= 2.0
+                && (size.y - self.pinned_size[1]).abs() <= 2.0
+            {
+                self.pending_pinned_size_frames = 0;
+            } else {
+                self.pending_pinned_size_frames -= 1;
+            }
+            return;
+        }
+
+        let clamped = clamp_pinned_size([size.x, size.y]);
+        if (clamped[0] - self.pinned_size[0]).abs() >= 1.0
+            || (clamped[1] - self.pinned_size[1]).abs() >= 1.0
+        {
+            self.pinned_size = clamped;
+            self.pinned_size_dirty = true;
+            self.last_pinned_resize_at = Some(Instant::now());
+        }
+
+        if self.pinned_size_dirty {
+            let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+            if !primary_down
+                && self
+                    .last_pinned_resize_at
+                    .is_none_or(|t| t.elapsed() >= PINNED_SIZE_SAVE_DEBOUNCE)
+            {
+                self.save_state();
+                self.pinned_size_dirty = false;
+                self.last_pinned_resize_at = None;
+            } else {
+                ctx.request_repaint_after(PINNED_SIZE_SAVE_DEBOUNCE);
+            }
         }
     }
     fn apply_theme(ctx: &egui::Context) {
@@ -223,6 +376,11 @@ impl StopwatchApp {
     }
 
     fn toggle_pinned(&mut self, ctx: &egui::Context) {
+        if self.pinned && self.pinned_size_dirty {
+            self.save_state();
+            self.pinned_size_dirty = false;
+            self.last_pinned_resize_at = None;
+        }
         self.pinned = !self.pinned;
         let level = if self.pinned {
             WindowLevel::AlwaysOnTop
@@ -231,26 +389,25 @@ impl StopwatchApp {
         };
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(!self.pinned));
-        let [width, height] = if self.pinned {
-            PINNED_SIZE
-        } else {
-            UNPINNED_SIZE
-        };
-        ctx.send_viewport_cmd(ViewportCommand::Resizable(!self.pinned));
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+
         if self.pinned {
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(width, height)));
-            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::new(width, height)));
+            let [width, height] = clamp_pinned_size(self.pinned_size);
+            self.pinned_size = [width, height];
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::from(PINNED_MIN_SIZE)));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::from(PINNED_MAX_SIZE)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
+            self.pending_pin_position_frames = 3;
+            self.pending_pinned_size_frames = 6;
         } else {
             let monitor_size = ctx
                 .input(|input| input.viewport().monitor_size)
                 .unwrap_or(Vec2::new(4096.0, 2160.0));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(monitor_size));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(400.0, 300.0)));
-        }
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
-
-        if self.pinned {
-            self.pending_pin_position_frames = 3;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(UNPINNED_SIZE)));
+            self.pending_pin_position_frames = 0;
+            self.pending_pinned_size_frames = 0;
         }
     }
 
@@ -265,7 +422,7 @@ impl StopwatchApp {
                 input
                     .viewport()
                     .outer_rect
-                    .map_or(PINNED_SIZE[0], |rect| rect.width()),
+                    .map_or(self.pinned_size[0], |rect| rect.width()),
             )
         });
         if let Some(monitor_size) = monitor_size {
@@ -547,7 +704,7 @@ impl StopwatchApp {
         }
     }
 
-    fn pinned_sheets_status(&self, ui: &mut egui::Ui) {
+    fn pinned_sheets_status(&self, ui: &mut egui::Ui, font_size: f32) {
         match &self.sheets_status {
             SheetsStatus::Sent(receipt) => {
                 let short_text = match receipt.minutes {
@@ -556,21 +713,21 @@ impl StopwatchApp {
                 };
                 let hover = format_sent_receipt(receipt);
                 ui.add(
-                    egui::Label::new(RichText::new(short_text).size(13.0).color(SUCCESS_TEXT))
+                    egui::Label::new(RichText::new(short_text).size(font_size).color(SUCCESS_TEXT))
                         .truncate(),
                 )
                 .on_hover_text(hover);
             }
             SheetsStatus::Failed(message) => {
                 ui.add(
-                    egui::Label::new(RichText::new("Failed").size(13.0).color(ERROR_TEXT))
+                    egui::Label::new(RichText::new("Failed").size(font_size).color(ERROR_TEXT))
                         .truncate(),
                 )
                 .on_hover_text(message);
             }
             SheetsStatus::Sending(_) => {
                 ui.add(
-                    egui::Label::new(RichText::new("Sending…").size(13.0).color(MUTED_TEXT))
+                    egui::Label::new(RichText::new("Sending…").size(font_size).color(MUTED_TEXT))
                         .truncate(),
                 );
             }
@@ -709,7 +866,7 @@ impl StopwatchApp {
         ctx.request_repaint();
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
+    fn controls(&mut self, ui: &mut egui::Ui, pinned_layout: Option<&PinnedLayout>) {
         let start_icon = if self.stopwatch.is_running() {
             Icon::Pause
         } else {
@@ -723,22 +880,22 @@ impl StopwatchApp {
             "Resume"
         };
 
-        if self.pinned {
-            let row_width = PINNED_SIZE[0] - 2.0 * f32::from(PINNED_MARGIN);
+        if let Some(layout) = pinned_layout {
             ui.allocate_ui_with_layout(
-                Vec2::new(row_width, 38.0),
+                Vec2::new(layout.inner_w, layout.controls_h),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = layout.controls_spacing;
                     ui.spacing_mut().button_padding = Vec2::new(4.0, 1.0);
+                    let controls_radius = CornerRadius::same(layout.controls_radius);
                     if icon_button(
                         ui,
-                        Vec2::new(76.0, 38.0),
+                        Vec2::new(layout.start_w, layout.controls_h),
                         start_icon,
-                        18.0,
+                        layout.controls_icon_size,
                         ACCENT,
                         Stroke::NONE,
-                        CornerRadius::same(11),
+                        controls_radius,
                     )
                     .on_hover_text(start_tooltip)
                     .clicked()
@@ -750,12 +907,12 @@ impl StopwatchApp {
                         .add_enabled_ui(!self.stopwatch.elapsed().is_zero(), |ui| {
                             icon_button(
                                 ui,
-                                Vec2::new(56.0, 38.0),
+                                Vec2::new(layout.reset_w, layout.controls_h),
                                 Icon::Reset,
-                                18.0,
+                                layout.controls_icon_size,
                                 PANEL_LIGHT,
                                 Stroke::new(1.0_f32, BORDER_STROKE_COLOR),
-                                CornerRadius::same(11),
+                                controls_radius,
                             )
                             .on_hover_text("Reset")
                         })
@@ -769,11 +926,11 @@ impl StopwatchApp {
                     if ui
                         .add_enabled_ui(enabled, |ui| {
                             ui.add_sized(
-                                [84.0, 38.0],
-                                Button::new(RichText::new(label).strong().size(14.5))
+                                [layout.sheet_w, layout.controls_h],
+                                Button::new(RichText::new(label).strong().size(layout.sheet_font_size))
                                     .fill(PANEL_LIGHT)
                                     .stroke(Stroke::new(1.0_f32, BORDER_STROKE_COLOR))
-                                    .corner_radius(CornerRadius::same(11)),
+                                    .corner_radius(controls_radius),
                             )
                             .on_hover_text(tooltip)
                         })
@@ -905,6 +1062,7 @@ enum Icon {
     Play,
     Pause,
     Reset,
+    Minimize,
     Expand,
     Pin,
     Close,
@@ -966,6 +1124,15 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, size: f32, 
                 base - radial * (head * 0.7),
             ];
             painter.add(egui::Shape::convex_polygon(arrow, color, Stroke::NONE));
+        }
+        Icon::Minimize => {
+            let half = r * 0.72;
+            let y = c.y + r * 0.28;
+            let stroke = Stroke::new((size * 0.15).clamp(1.5, 2.2), color);
+            painter.line_segment(
+                [egui::pos2(c.x - half, y), egui::pos2(c.x + half, y)],
+                stroke,
+            );
         }
         Icon::Expand => {
             let half = r * 0.80;
@@ -1043,25 +1210,83 @@ fn icon_button(
     response
 }
 
+fn pinned_resize_handles(
+    screen_rect: egui::Rect,
+    layout: &PinnedLayout,
+) -> [(ResizeDirection, CursorIcon, egui::Rect); 4] {
+    let c = PINNED_RESIZE_CORNER_HIT;
+    // Keep the top-right handle inside the outer margin so it never overlaps Close.
+    let ne = layout.margin.clamp(8.0, PINNED_RESIZE_CORNER_HIT);
+    [
+        (
+            ResizeDirection::SouthEast,
+            CursorIcon::ResizeNwSe,
+            egui::Rect::from_min_max(
+                egui::pos2(screen_rect.max.x - c, screen_rect.max.y - c),
+                screen_rect.max,
+            ),
+        ),
+        (
+            ResizeDirection::SouthWest,
+            CursorIcon::ResizeNeSw,
+            egui::Rect::from_min_max(
+                egui::pos2(screen_rect.min.x, screen_rect.max.y - c),
+                egui::pos2(screen_rect.min.x + c, screen_rect.max.y),
+            ),
+        ),
+        (
+            ResizeDirection::NorthWest,
+            CursorIcon::ResizeNwSe,
+            egui::Rect::from_min_max(
+                screen_rect.min,
+                egui::pos2(screen_rect.min.x + c, screen_rect.min.y + c),
+            ),
+        ),
+        (
+            ResizeDirection::NorthEast,
+            CursorIcon::ResizeNeSw,
+            egui::Rect::from_min_max(
+                egui::pos2(screen_rect.max.x - ne, screen_rect.min.y),
+                egui::pos2(screen_rect.max.x, screen_rect.min.y + ne),
+            ),
+        ),
+    ]
+}
+
 impl StopwatchApp {
-    fn handle_background_drag(&mut self, ctx: &egui::Context, ui: &egui::Ui, rect: egui::Rect) {
+    fn handle_background_drag(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        pinned_layout: Option<&PinnedLayout>,
+    ) {
         let bg_probe = ui.interact(
             rect,
             egui::Id::new("window_background_drag"),
             egui::Sense::click(),
         );
-        let (primary_pressed, primary_down, pointer_moved) = ctx.input(|i| {
+        let (primary_pressed, primary_down, pointer_moved, press_pos) = ctx.input(|i| {
             (
                 i.pointer.button_pressed(egui::PointerButton::Primary),
                 i.pointer.button_down(egui::PointerButton::Primary),
                 i.pointer.delta() != Vec2::ZERO,
+                i.pointer.press_origin().or_else(|| i.pointer.interact_pos()),
             )
+        });
+        let in_resize_corner = pinned_layout.is_some_and(|layout| {
+            press_pos.is_some_and(|pos| {
+                pinned_resize_handles(rect, layout)
+                    .iter()
+                    .any(|(_, _, handle_rect)| handle_rect.contains(pos))
+            })
         });
         if !primary_down {
             self.background_drag_eligible = false;
             self.background_drag_started = false;
         } else {
             if primary_pressed
+                && !in_resize_corner
                 && bg_probe.is_pointer_button_down_on()
                 && ctx.dragged_id().is_none()
             {
@@ -1078,25 +1303,77 @@ impl StopwatchApp {
         }
     }
 
+    fn handle_pinned_resize_handles(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &egui::Ui,
+        screen_rect: egui::Rect,
+        layout: &PinnedLayout,
+    ) {
+        let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        for (idx, (dir, cursor, rect)) in pinned_resize_handles(screen_rect, layout)
+            .into_iter()
+            .enumerate()
+        {
+            let response = ui.interact(
+                rect,
+                egui::Id::new(("pinned_resize_handle", idx)),
+                egui::Sense::click_and_drag(),
+            );
+            let active = response.hovered() || response.is_pointer_button_down_on();
+            if active {
+                ctx.set_cursor_icon(cursor);
+            }
+            if dir == ResizeDirection::SouthEast {
+                let r = f32::from(layout.corner_radius);
+                let grip_color = if active { ACCENT } else { CHROME_STROKE_COLOR };
+                let stroke = Stroke::new(1.2_f32, grip_color);
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(screen_rect.max.x - r * 0.68, screen_rect.max.y - r * 0.26),
+                        egui::pos2(screen_rect.max.x - r * 0.26, screen_rect.max.y - r * 0.68),
+                    ],
+                    stroke,
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(screen_rect.max.x - r * 0.46, screen_rect.max.y - r * 0.26),
+                        egui::pos2(screen_rect.max.x - r * 0.26, screen_rect.max.y - r * 0.46),
+                    ],
+                    stroke,
+                );
+            }
+            if response.is_pointer_button_down_on() && primary_pressed {
+                self.pending_pin_position_frames = 0;
+                self.background_drag_eligible = false;
+                self.background_drag_started = false;
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
     fn show_ui(&mut self, ctx: &egui::Context) -> egui::Rect {
         let mut used_rect = egui::Rect::NOTHING;
         if self.pinned {
+            self.sync_pinned_size(ctx);
             let screen_rect = ctx.screen_rect();
-            let inner_rect = screen_rect.shrink(f32::from(PINNED_MARGIN));
+            let layout = PinnedLayout::from_size(screen_rect.size());
+            let inner_rect = screen_rect.shrink(layout.margin);
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
                     ui.painter().rect(
                         screen_rect,
-                        CornerRadius::same(PINNED_CORNER_RADIUS),
+                        CornerRadius::same(layout.corner_radius),
                         BACKGROUND,
                         Stroke::new(1.0_f32, BORDER_STROKE_COLOR),
                         egui::StrokeKind::Inside,
                     );
-                    self.handle_background_drag(ctx, ui, screen_rect);
+                    self.handle_background_drag(ctx, ui, screen_rect, Some(&layout));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                        used_rect = self.show_panel_contents(ctx, ui);
+                        used_rect = self.show_pinned_contents(ctx, ui, &layout);
                     });
+                    self.handle_pinned_resize_handles(ctx, ui, screen_rect, &layout);
                 });
         } else {
             let screen_rect = ctx.screen_rect();
@@ -1107,137 +1384,179 @@ impl StopwatchApp {
                         .inner_margin(Margin::symmetric(24, 8)),
                 )
                 .show(ctx, |ui| {
-                    self.handle_background_drag(ctx, ui, screen_rect);
+                    self.handle_background_drag(ctx, ui, screen_rect, None);
                     used_rect = self.show_panel_contents(ctx, ui);
                 });
         }
         used_rect
     }
 
-    fn show_panel_contents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> egui::Rect {
-                ui.horizontal(|ui| {
-                    if self.pinned {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.spacing_mut().button_padding = Vec2::ZERO;
-                    } else {
-                        ui.heading(RichText::new(APP_NAME).color(TEXT).size(26.0).strong());
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.pinned {
-                            if icon_button(
-                                ui,
-                                Vec2::new(30.0, 28.0),
-                                Icon::Close,
-                                14.0,
-                                PANEL,
-                                Stroke::new(1.0_f32, CHROME_STROKE_COLOR),
-                                CornerRadius::same(8),
-                            )
-                            .on_hover_text("Close")
-                            .clicked()
-                            {
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                            if icon_button(
-                                ui,
-                                Vec2::new(30.0, 28.0),
-                                Icon::Expand,
-                                14.5,
-                                PANEL,
-                                Stroke::new(1.0_f32, CHROME_STROKE_COLOR),
-                                CornerRadius::same(8),
-                            )
-                            .on_hover_text("Unpin window")
-                            .clicked()
-                            {
-                                self.toggle_pinned(ctx);
-                            }
-                            let status_width = ui.available_width().max(0.0);
-                            if status_width > 0.0 {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(status_width, 28.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        self.pinned_sheets_status(ui);
-                                    },
-                                );
-                            }
-                        } else {
-                            if icon_button(
-                                ui,
-                                Vec2::new(42.0, 36.0),
-                                Icon::Pin,
-                                18.0,
-                                PANEL_LIGHT,
-                                Stroke::new(1.0_f32, BORDER_STROKE_COLOR),
-                                CornerRadius::same(14),
-                            )
-                            .on_hover_text("Pin to top right")
-                            .clicked()
-                            {
-                                self.toggle_pinned(ctx);
-                            }
-                            let mut sheets_button = Button::new(
-                                RichText::new("Sheets").strong().size(14.0),
-                            )
-                            .fill(PANEL_LIGHT)
-                            .stroke(if self.show_sheets_settings {
-                                Stroke::new(1.5_f32, ACCENT)
-                            } else {
-                                Stroke::new(1.0_f32, Color32::from_rgb(73, 98, 130))
-                            })
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::new(72.0, 36.0));
-                            if self.sheets_config.is_configured() && !self.show_sheets_settings {
-                                sheets_button = sheets_button.stroke(Stroke::new(
-                                    1.0_f32,
-                                    Color32::from_rgb(95, 136, 175),
-                                ));
-                            }
-                            if ui
-                                .add(sheets_button)
-                                .on_hover_text("Configure Google Sheets integration")
-                                .clicked()
-                            {
-                                self.show_sheets_settings = !self.show_sheets_settings;
-                            }
-                        }
-                    });
-                });
+    fn show_pinned_contents(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        layout: &PinnedLayout,
+    ) -> egui::Rect {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(layout.inner_w, layout.chrome_btn_h),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = layout.chrome_spacing;
+                ui.spacing_mut().button_padding = Vec2::ZERO;
+                let chrome_size = Vec2::new(layout.chrome_btn_w, layout.chrome_btn_h);
+                let chrome_stroke = Stroke::new(1.0_f32, CHROME_STROKE_COLOR);
+                let chrome_radius = CornerRadius::same(layout.chrome_radius);
 
-                ui.add_space(if self.pinned { 6.0 } else { 22.0 });
+                if icon_button(
+                    ui,
+                    chrome_size,
+                    Icon::Close,
+                    layout.chrome_icon_size,
+                    PANEL,
+                    chrome_stroke,
+                    chrome_radius,
+                )
+                .on_hover_text("Close")
+                .clicked()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                if icon_button(
+                    ui,
+                    chrome_size,
+                    Icon::Expand,
+                    layout.chrome_icon_size,
+                    PANEL,
+                    chrome_stroke,
+                    chrome_radius,
+                )
+                .on_hover_text("Unpin window")
+                .clicked()
+                {
+                    self.toggle_pinned(ctx);
+                }
+                if icon_button(
+                    ui,
+                    chrome_size,
+                    Icon::Minimize,
+                    layout.chrome_icon_size,
+                    PANEL,
+                    chrome_stroke,
+                    chrome_radius,
+                )
+                .on_hover_text("Minimize")
+                .clicked()
+                {
+                    self.pending_pin_position_frames = 0;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                let status_width = ui.available_width().max(0.0);
+                if status_width > 0.0 {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(status_width, layout.chrome_btn_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            self.pinned_sheets_status(ui, layout.status_font_size);
+                        },
+                    );
+                }
+            },
+        );
 
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.label(
+        ui.allocate_ui_with_layout(
+            Vec2::new(layout.inner_w, layout.middle_h),
+            Layout::centered_and_justified(Direction::TopDown),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
                         RichText::new(self.stopwatch.formatted())
                             .monospace()
                             .color(TEXT)
-                            .size(if self.pinned { 32.0 } else { 64.0 }),
-                    );
-                    ui.add_space(if self.pinned { 9.0 } else { 20.0 });
-                    self.controls(ui);
-                    if !self.pinned {
-                        self.sheets_status_row(ui);
-                    }
-                });
+                            .size(layout.timer_font_size),
+                    )
+                    .extend(),
+                );
+            },
+        );
 
-                if !self.pinned {
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("main_lower_scroll")
-                        .drag_to_scroll(false)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if self.show_sheets_settings {
-                                self.sheets_settings_panel(ui);
-                                ui.add_space(12.0);
-                            }
+        self.controls(ui, Some(layout));
 
-                            self.update_panel(ui);
-                        });
+        ui.min_rect()
+    }
+
+    fn show_panel_contents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> egui::Rect {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new(APP_NAME).color(TEXT).size(26.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Vec2::new(42.0, 36.0),
+                    Icon::Pin,
+                    18.0,
+                    PANEL_LIGHT,
+                    Stroke::new(1.0_f32, BORDER_STROKE_COLOR),
+                    CornerRadius::same(14),
+                )
+                .on_hover_text("Pin to top right")
+                .clicked()
+                {
+                    self.toggle_pinned(ctx);
+                }
+                let mut sheets_button = Button::new(RichText::new("Sheets").strong().size(14.0))
+                    .fill(PANEL_LIGHT)
+                    .stroke(if self.show_sheets_settings {
+                        Stroke::new(1.5_f32, ACCENT)
+                    } else {
+                        Stroke::new(1.0_f32, Color32::from_rgb(73, 98, 130))
+                    })
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(72.0, 36.0));
+                if self.sheets_config.is_configured() && !self.show_sheets_settings {
+                    sheets_button = sheets_button.stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgb(95, 136, 175),
+                    ));
+                }
+                if ui
+                    .add(sheets_button)
+                    .on_hover_text("Configure Google Sheets integration")
+                    .clicked()
+                {
+                    self.show_sheets_settings = !self.show_sheets_settings;
+                }
+            });
+        });
+
+        ui.add_space(22.0);
+
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.label(
+                RichText::new(self.stopwatch.formatted())
+                    .monospace()
+                    .color(TEXT)
+                    .size(64.0),
+            );
+            ui.add_space(20.0);
+            self.controls(ui, None);
+            self.sheets_status_row(ui);
+        });
+
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical()
+            .id_salt("main_lower_scroll")
+            .drag_to_scroll(false)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.show_sheets_settings {
+                    self.sheets_settings_panel(ui);
+                    ui.add_space(12.0);
                 }
 
-                ui.min_rect()
+                self.update_panel(ui);
+            });
+
+        ui.min_rect()
     }
 }
 
@@ -1297,30 +1616,70 @@ mod tests {
         (used_rect, full_output)
     }
 
-    fn run_pinned_layout(app: &mut StopwatchApp) -> (egui::Rect, egui::FullOutput) {
+    fn run_pinned_layout_at(
+        app: &mut StopwatchApp,
+        size: [f32; 2],
+    ) -> (egui::Rect, egui::FullOutput) {
         app.pinned = true;
-        run_layout(app, PINNED_SIZE)
+        run_layout(app, size)
     }
 
-    fn find_pinned_panel_rect_in_shape(shape: &egui::Shape) -> Option<&egui::epaint::RectShape> {
+    fn run_pinned_layout(app: &mut StopwatchApp) -> (egui::Rect, egui::FullOutput) {
+        run_pinned_layout_at(app, PINNED_DEFAULT_SIZE)
+    }
+
+    fn find_pinned_panel_rect_in_shape(
+        shape: &egui::Shape,
+        corner_radius: u8,
+    ) -> Option<&egui::epaint::RectShape> {
         match shape {
             egui::Shape::Rect(rect_shape)
                 if rect_shape.fill == BACKGROUND
-                    && rect_shape.corner_radius == CornerRadius::same(PINNED_CORNER_RADIUS) =>
+                    && rect_shape.corner_radius == CornerRadius::same(corner_radius) =>
             {
                 Some(rect_shape)
             }
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(find_pinned_panel_rect_in_shape),
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|s| find_pinned_panel_rect_in_shape(s, corner_radius)),
             _ => None,
         }
     }
 
     fn find_pinned_panel_rect(
         shapes: &[egui::epaint::ClippedShape],
+        corner_radius: u8,
     ) -> Option<&egui::epaint::RectShape> {
         shapes
             .iter()
-            .find_map(|clipped| find_pinned_panel_rect_in_shape(&clipped.shape))
+            .find_map(|clipped| find_pinned_panel_rect_in_shape(&clipped.shape, corner_radius))
+    }
+
+    fn find_rects_in_shape(
+        shape: &egui::Shape,
+        predicate: &impl Fn(&egui::epaint::RectShape) -> bool,
+        out: &mut Vec<egui::Rect>,
+    ) {
+        match shape {
+            egui::Shape::Rect(rect_shape) if predicate(rect_shape) => out.push(rect_shape.rect),
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    find_rects_in_shape(s, predicate, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        predicate: impl Fn(&egui::epaint::RectShape) -> bool,
+    ) -> Vec<egui::Rect> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            find_rects_in_shape(&clipped.shape, &predicate, &mut out);
+        }
+        out
     }
 
     fn find_rect_in_shape(
@@ -1350,7 +1709,7 @@ mod tests {
         size: [f32; 2],
         start: egui::Pos2,
         delta: Vec2,
-    ) -> (Vec<ViewportCommand>, Vec<egui::epaint::ClippedShape>) {
+    ) -> (Vec<ViewportCommand>, Vec<egui::epaint::ClippedShape>, CursorIcon) {
         let ctx = egui::Context::default();
         StopwatchApp::apply_theme(&ctx);
         let screen_rect = Some(egui::Rect::from_min_size(
@@ -1370,6 +1729,7 @@ mod tests {
 
         let _ = run_frame(vec![]);
         let hover_output = run_frame(vec![egui::Event::PointerMoved(start)]);
+        let hover_cursor = hover_output.platform_output.cursor_icon;
         let press_output = run_frame(vec![egui::Event::PointerButton {
             pos: start,
             button: egui::PointerButton::Primary,
@@ -1384,7 +1744,53 @@ mod tests {
                 commands.extend(viewport.commands.iter().cloned());
             }
         }
-        (commands, hover_output.shapes)
+        (commands, hover_output.shapes, hover_cursor)
+    }
+
+    fn simulate_click(
+        app: &mut StopwatchApp,
+        size: [f32; 2],
+        pos: egui::Pos2,
+    ) -> Vec<ViewportCommand> {
+        let ctx = egui::Context::default();
+        StopwatchApp::apply_theme(&ctx);
+        let screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::from(size),
+        ));
+        let mut run_frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect,
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let _ = app.show_ui(ctx);
+            })
+        };
+
+        let _ = run_frame(vec![]);
+        let _ = run_frame(vec![egui::Event::PointerMoved(pos)]);
+        let press_output = run_frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let release_output = run_frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+
+        let mut commands = Vec::new();
+        for output in [press_output, release_output] {
+            if let Some(viewport) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+                commands.extend(viewport.commands.iter().cloned());
+            }
+        }
+        commands
     }
 
     fn has_start_drag(commands: &[ViewportCommand]) -> bool {
@@ -1456,93 +1862,105 @@ mod tests {
 
     #[test]
     fn pinned_layout_fits_within_pinned_size_across_states() {
-        let mut unconfigured = StopwatchApp::default();
-        let mut configured_running = StopwatchApp::default();
-        configured_running.sheets_config.webhook_url =
-            "https://script.google.com/macros/s/test/exec".to_owned();
-        configured_running.stopwatch.toggle();
-        std::thread::sleep(Duration::from_millis(2));
+        let test_sizes = [
+            PINNED_DEFAULT_SIZE,
+            PINNED_MIN_SIZE,
+            [256.0, 150.0],
+            [380.0, 110.0],
+            [190.0, 220.0],
+            PINNED_MAX_SIZE,
+        ];
 
-        let mut sending = StopwatchApp::default();
-        sending.sheets_config.webhook_url =
-            "https://script.google.com/macros/s/test/exec".to_owned();
-        let (_tx, rx) = mpsc::channel();
-        sending.sheets_rx = Some(rx);
-        sending.sheets_status = SheetsStatus::Sending(12);
+        for size in test_sizes {
+            let layout = PinnedLayout::from_size(Vec2::from(size));
 
-        let mut sent = StopwatchApp::default();
-        sent.sheets_config.webhook_url =
-            "https://script.google.com/macros/s/test/exec".to_owned();
-        sent.sheets_status = SheetsStatus::Sent(SendReceipt {
-            spreadsheet: Some("Time Log".to_owned()),
-            sheet: "Sheet1".to_owned(),
-            date: Some("2026-11-22".to_owned()),
-            minutes: Some(125),
-            row: Some(4),
-            updated: Some(false),
-        });
+            let mut unconfigured = StopwatchApp::default();
+            let mut configured_running = StopwatchApp::default();
+            configured_running.sheets_config.webhook_url =
+                "https://script.google.com/macros/s/test/exec".to_owned();
+            configured_running.stopwatch.toggle();
+            std::thread::sleep(Duration::from_millis(2));
 
-        let mut failed = StopwatchApp::default();
-        failed.sheets_config.webhook_url =
-            "https://script.google.com/macros/s/test/exec".to_owned();
-        failed.sheets_status = SheetsStatus::Failed("Network timeout".to_owned());
+            let mut sending = StopwatchApp::default();
+            sending.sheets_config.webhook_url =
+                "https://script.google.com/macros/s/test/exec".to_owned();
+            let (_tx, rx) = mpsc::channel();
+            sending.sheets_rx = Some(rx);
+            sending.sheets_status = SheetsStatus::Sending(12);
 
-        let margin = f32::from(PINNED_MARGIN);
-        for (name, app) in [
-            ("unconfigured", &mut unconfigured),
-            ("configured_running", &mut configured_running),
-            ("sending", &mut sending),
-            ("sent", &mut sent),
-            ("failed", &mut failed),
-        ] {
-            let (used_rect, full_output) = run_pinned_layout(app);
-            assert_eq!(
-                app.clear_color(&egui::Visuals::dark())[3],
-                0.0,
-                "{name}: pinned mode must use transparent clear_color"
-            );
-            let panel_rect = find_pinned_panel_rect(&full_output.shapes)
-                .expect("pinned panel rect shape with rounded corners must be emitted");
-            assert!(
-                panel_rect.stroke.width >= 1.0,
-                "{name}: pinned panel border stroke must be visible: {:?}",
-                panel_rect.stroke
-            );
-            let stroke_outset = match panel_rect.stroke_kind {
-                egui::StrokeKind::Inside => 0.0,
-                egui::StrokeKind::Middle => panel_rect.stroke.width * 0.5,
-                egui::StrokeKind::Outside => panel_rect.stroke.width,
-            };
-            assert!(
-                panel_rect.rect.min.x - stroke_outset >= -0.01
-                    && panel_rect.rect.min.y - stroke_outset >= -0.01
-                    && panel_rect.rect.max.x + stroke_outset <= PINNED_SIZE[0] + 0.01
-                    && panel_rect.rect.max.y + stroke_outset <= PINNED_SIZE[1] + 0.01,
-                "{name}: pinned border clipped outside window bounds: rect={:?}, stroke_kind={:?}, stroke_width={}",
-                panel_rect.rect,
-                panel_rect.stroke_kind,
-                panel_rect.stroke.width
-            );
-            assert!(
-                (panel_rect.rect.width() - PINNED_SIZE[0]).abs() <= 0.5
-                    && (panel_rect.rect.height() - PINNED_SIZE[1]).abs() <= 0.5,
-                "{name}: pinned panel rect did not fill PINNED_SIZE: rect={:?}",
-                panel_rect.rect
-            );
-            let used_height = used_rect.max.y + margin;
-            assert!(
-                used_rect.max.x + margin <= PINNED_SIZE[0] + 0.5,
-                "{name}: width overflowed pinned bounds: used_rect={used_rect:?}"
-            );
-            assert!(
-                used_height <= PINNED_SIZE[1] + 0.5,
-                "{name}: height overflowed pinned bounds: used_rect={used_rect:?}"
-            );
-            assert!(
-                used_height >= PINNED_SIZE[1] - 6.0,
-                "{name}: excessive vertical slack (used_height={used_height}, target={}): used_rect={used_rect:?}",
-                PINNED_SIZE[1]
-            );
+            let mut sent = StopwatchApp::default();
+            sent.sheets_config.webhook_url =
+                "https://script.google.com/macros/s/test/exec".to_owned();
+            sent.sheets_status = SheetsStatus::Sent(SendReceipt {
+                spreadsheet: Some("Time Log".to_owned()),
+                sheet: "Sheet1".to_owned(),
+                date: Some("2026-11-22".to_owned()),
+                minutes: Some(125),
+                row: Some(4),
+                updated: Some(false),
+            });
+
+            let mut failed = StopwatchApp::default();
+            failed.sheets_config.webhook_url =
+                "https://script.google.com/macros/s/test/exec".to_owned();
+            failed.sheets_status = SheetsStatus::Failed("Network timeout".to_owned());
+
+            for (name, app) in [
+                ("unconfigured", &mut unconfigured),
+                ("configured_running", &mut configured_running),
+                ("sending", &mut sending),
+                ("sent", &mut sent),
+                ("failed", &mut failed),
+            ] {
+                let (used_rect, full_output) = run_pinned_layout_at(app, size);
+                assert_eq!(
+                    app.clear_color(&egui::Visuals::dark())[3],
+                    0.0,
+                    "{name}@{size:?}: pinned mode must use transparent clear_color"
+                );
+                let panel_rect = find_pinned_panel_rect(&full_output.shapes, layout.corner_radius)
+                    .expect("pinned panel rect shape with rounded corners must be emitted");
+                assert!(
+                    panel_rect.stroke.width >= 1.0,
+                    "{name}@{size:?}: pinned panel border stroke must be visible: {:?}",
+                    panel_rect.stroke
+                );
+                let stroke_outset = match panel_rect.stroke_kind {
+                    egui::StrokeKind::Inside => 0.0,
+                    egui::StrokeKind::Middle => panel_rect.stroke.width * 0.5,
+                    egui::StrokeKind::Outside => panel_rect.stroke.width,
+                };
+                assert!(
+                    panel_rect.rect.min.x - stroke_outset >= -0.01
+                        && panel_rect.rect.min.y - stroke_outset >= -0.01
+                        && panel_rect.rect.max.x + stroke_outset <= size[0] + 0.01
+                        && panel_rect.rect.max.y + stroke_outset <= size[1] + 0.01,
+                    "{name}@{size:?}: pinned border clipped outside window bounds: rect={:?}, stroke_kind={:?}, stroke_width={}",
+                    panel_rect.rect,
+                    panel_rect.stroke_kind,
+                    panel_rect.stroke.width
+                );
+                assert!(
+                    (panel_rect.rect.width() - size[0]).abs() <= 0.5
+                        && (panel_rect.rect.height() - size[1]).abs() <= 0.5,
+                    "{name}@{size:?}: pinned panel rect did not fill size: rect={:?}",
+                    panel_rect.rect
+                );
+                let used_height = used_rect.max.y + layout.margin;
+                assert!(
+                    used_rect.max.x + layout.margin <= size[0] + 0.5,
+                    "{name}@{size:?}: width overflowed pinned bounds: used_rect={used_rect:?}"
+                );
+                assert!(
+                    used_height <= size[1] + 0.5,
+                    "{name}@{size:?}: height overflowed pinned bounds: used_rect={used_rect:?}"
+                );
+                assert!(
+                    used_height >= size[1] - 6.0,
+                    "{name}@{size:?}: excessive vertical slack (used_height={used_height}, target={}): used_rect={used_rect:?}",
+                    size[1]
+                );
+            }
         }
     }
 
@@ -1593,10 +2011,10 @@ mod tests {
             pinned: true,
             ..Default::default()
         };
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut pinned_top_left,
-            PINNED_SIZE,
-            egui::pos2(25.0, 23.0),
+            PINNED_DEFAULT_SIZE,
+            egui::pos2(24.0, 20.0),
             Vec2::new(12.0, 8.0),
         );
         assert!(
@@ -1608,10 +2026,10 @@ mod tests {
             pinned: true,
             ..Default::default()
         };
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut pinned_top,
-            PINNED_SIZE,
-            egui::pos2(96.0, 23.0),
+            PINNED_DEFAULT_SIZE,
+            egui::pos2(80.0, 20.0),
             Vec2::new(12.0, 8.0),
         );
         assert!(
@@ -1623,10 +2041,10 @@ mod tests {
             pinned: true,
             ..Default::default()
         };
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut pinned_timer,
-            PINNED_SIZE,
-            egui::pos2(112.0, 62.0),
+            PINNED_DEFAULT_SIZE,
+            egui::pos2(104.0, 55.0),
             Vec2::new(10.0, 6.0),
         );
         assert!(
@@ -1641,9 +2059,9 @@ mod tests {
         let (_, output) = run_pinned_layout(&mut pinned_btn);
         let accent_rect = find_rect(&output.shapes, |r| r.fill == ACCENT)
             .expect("pinned start button rect must exist");
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut pinned_btn,
-            PINNED_SIZE,
+            PINNED_DEFAULT_SIZE,
             accent_rect.center(),
             Vec2::new(8.0, 4.0),
         );
@@ -1653,7 +2071,7 @@ mod tests {
         );
 
         let mut unpinned_upper = StopwatchApp::default();
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut unpinned_upper,
             UNPINNED_SIZE,
             egui::pos2(40.0, 110.0),
@@ -1665,7 +2083,7 @@ mod tests {
         );
 
         let mut unpinned_lower = StopwatchApp::default();
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut unpinned_lower,
             UNPINNED_SIZE,
             egui::pos2(280.0, 380.0),
@@ -1680,7 +2098,7 @@ mod tests {
         let (_, output) = run_layout(&mut unpinned_btn, UNPINNED_SIZE);
         let accent_rect = find_rect(&output.shapes, |r| r.fill == ACCENT)
             .expect("unpinned start button rect must exist");
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut unpinned_btn,
             UNPINNED_SIZE,
             accent_rect.center(),
@@ -1703,7 +2121,7 @@ mod tests {
                 && r.rect.min.y > 220.0
         })
         .expect("Web App URL TextEdit rect must exist");
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut unpinned_input,
             UNPINNED_SIZE,
             text_edit_rect.center(),
@@ -1718,10 +2136,10 @@ mod tests {
             pinned: true,
             ..Default::default()
         };
-        let (cmds, _) = simulate_drag(
+        let (cmds, _, _) = simulate_drag(
             &mut stationary_click,
-            PINNED_SIZE,
-            egui::pos2(96.0, 23.0),
+            PINNED_DEFAULT_SIZE,
+            egui::pos2(80.0, 20.0),
             Vec2::ZERO,
         );
         assert!(
@@ -1778,7 +2196,7 @@ mod tests {
 
     #[test]
     fn build_viewport_configures_pinned_and_unpinned_windows() {
-        let unpinned = build_viewport(false);
+        let unpinned = build_viewport(false, PINNED_DEFAULT_SIZE);
         assert_eq!(unpinned.inner_size, Some(Vec2::from(UNPINNED_SIZE)));
         assert_eq!(unpinned.min_inner_size, Some(Vec2::new(400.0, 300.0)));
         assert_eq!(unpinned.max_inner_size, None);
@@ -1787,14 +2205,23 @@ mod tests {
         assert_eq!(unpinned.window_level, None);
         assert_eq!(unpinned.transparent, Some(true));
 
-        let pinned = build_viewport(true);
-        assert_eq!(pinned.inner_size, Some(Vec2::from(PINNED_SIZE)));
-        assert_eq!(pinned.min_inner_size, Some(Vec2::from(PINNED_SIZE)));
-        assert_eq!(pinned.max_inner_size, Some(Vec2::from(PINNED_SIZE)));
-        assert_eq!(pinned.resizable, Some(false));
+        let pinned = build_viewport(true, PINNED_DEFAULT_SIZE);
+        assert_eq!(pinned.inner_size, Some(Vec2::from(PINNED_DEFAULT_SIZE)));
+        assert_eq!(pinned.min_inner_size, Some(Vec2::from(PINNED_MIN_SIZE)));
+        assert_eq!(pinned.max_inner_size, Some(Vec2::from(PINNED_MAX_SIZE)));
+        assert_eq!(pinned.resizable, Some(true));
         assert_eq!(pinned.decorations, Some(false));
         assert_eq!(pinned.window_level, Some(WindowLevel::AlwaysOnTop));
         assert_eq!(pinned.transparent, Some(true));
+
+        let custom = build_viewport(true, [300.0, 180.0]);
+        assert_eq!(custom.inner_size, Some(Vec2::new(300.0, 180.0)));
+
+        let too_small = build_viewport(true, [100.0, 50.0]);
+        assert_eq!(too_small.inner_size, Some(Vec2::from(PINNED_MIN_SIZE)));
+
+        let too_large = build_viewport(true, [900.0, 700.0]);
+        assert_eq!(too_large.inner_size, Some(Vec2::from(PINNED_MAX_SIZE)));
     }
 
     #[test]
@@ -1812,17 +2239,20 @@ mod tests {
         app.stopwatch.toggle();
         std::thread::sleep(Duration::from_millis(25));
         app.pinned = true;
+        app.pinned_size = [244.0, 142.0];
 
         app.on_exit(None);
 
         let loaded = state::load_state_from(&state_file).unwrap();
         assert!(loaded.pinned);
         assert!(loaded.elapsed_ms >= 15);
+        assert_eq!(loaded.pinned_size, Some([244, 142]));
 
         let mut restored = StopwatchApp::from_state(loaded.clone(), Some(state_file.clone()));
         assert!(!restored.stopwatch.is_running());
         assert_eq!(restored.stopwatch.elapsed(), loaded.elapsed());
         assert!(restored.pinned);
+        assert_eq!(restored.pinned_size, [244.0, 142.0]);
         assert_eq!(restored.pending_pin_position_frames, 3);
 
         restored.stopwatch.reset();
@@ -1832,6 +2262,215 @@ mod tests {
         let cleared = state::load_state_from(&state_file).unwrap();
         assert_eq!(cleared.elapsed_ms, 0);
         assert!(!cleared.pinned);
+        assert_eq!(cleared.pinned_size, Some([244, 142]));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn pinned_default_size_is_smaller_than_previous_size_and_within_bounds() {
+        const {
+            assert!(PINNED_DEFAULT_SIZE[0] < 256.0);
+            assert!(PINNED_DEFAULT_SIZE[1] < 150.0);
+            assert!(PINNED_MIN_SIZE[0] <= PINNED_DEFAULT_SIZE[0]);
+            assert!(PINNED_MIN_SIZE[1] <= PINNED_DEFAULT_SIZE[1]);
+            assert!(PINNED_DEFAULT_SIZE[0] <= PINNED_MAX_SIZE[0]);
+            assert!(PINNED_DEFAULT_SIZE[1] <= PINNED_MAX_SIZE[1]);
+        }
+    }
+
+    #[test]
+    fn pinned_corner_drag_emits_begin_resize_and_sets_cursor_without_start_drag() {
+        let size = PINNED_DEFAULT_SIZE;
+        let corners = [
+            (
+                "SouthEast",
+                egui::pos2(size[0] - 4.0, size[1] - 4.0),
+                Vec2::new(10.0, 8.0),
+                ResizeDirection::SouthEast,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "SouthWest",
+                egui::pos2(4.0, size[1] - 4.0),
+                Vec2::new(-10.0, 8.0),
+                ResizeDirection::SouthWest,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "NorthWest",
+                egui::pos2(4.0, 4.0),
+                Vec2::new(-10.0, -8.0),
+                ResizeDirection::NorthWest,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "NorthEast",
+                egui::pos2(size[0] - 3.0, 3.0),
+                Vec2::new(10.0, -8.0),
+                ResizeDirection::NorthEast,
+                CursorIcon::ResizeNeSw,
+            ),
+        ];
+
+        for (name, pos, delta, expected_dir, expected_cursor) in corners {
+            let mut app = StopwatchApp {
+                pinned: true,
+                ..Default::default()
+            };
+            let (cmds, _, cursor) = simulate_drag(&mut app, size, pos, delta);
+            assert_eq!(
+                cursor, expected_cursor,
+                "{name}: expected cursor {expected_cursor:?}, got {cursor:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|cmd| matches!(cmd, ViewportCommand::BeginResize(dir) if *dir == expected_dir)),
+                "{name}: expected BeginResize({expected_dir:?}) in {cmds:?}"
+            );
+            assert!(
+                !has_start_drag(&cmds),
+                "{name}: corner resize must not emit StartDrag: {cmds:?}"
+            );
+        }
+
+        let mut close_app = StopwatchApp {
+            pinned: true,
+            ..Default::default()
+        };
+        let (_, output) = run_pinned_layout(&mut close_app);
+        let mut chrome_rects = find_rects(&output.shapes, |r| {
+            r.fill == PANEL && r.rect.width() <= 30.0 && r.rect.height() <= 30.0
+        });
+        chrome_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        let close_rect = chrome_rects
+            .last()
+            .copied()
+            .expect("pinned close button rect must exist");
+        let close_cmds = simulate_click(&mut close_app, size, close_rect.center());
+        assert!(
+            close_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::Close)),
+            "clicking Close button should emit Close: {close_cmds:?}"
+        );
+        assert!(
+            !close_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::BeginResize(_))),
+            "clicking Close button must not emit BeginResize: {close_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_minimize_button_emits_minimized_command() {
+        let mut app = StopwatchApp {
+            pinned: true,
+            ..Default::default()
+        };
+        let (_, output) = run_pinned_layout(&mut app);
+        let mut chrome_rects = find_rects(&output.shapes, |r| {
+            r.fill == PANEL && r.rect.width() <= 30.0 && r.rect.height() <= 30.0
+        });
+        chrome_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(
+            chrome_rects.len(),
+            3,
+            "expected Minimize, Unpin, and Close buttons in pinned chrome: {chrome_rects:?}"
+        );
+        let minimize_rect = chrome_rects[0];
+        let cmds = simulate_click(&mut app, PINNED_DEFAULT_SIZE, minimize_rect.center());
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::Minimized(true))),
+            "clicking Minimize button should emit Minimized(true): {cmds:?}"
+        );
+        assert!(app.pinned, "minimizing must keep pinned mode active");
+        assert!(
+            !cmds.iter().any(|cmd| matches!(cmd, ViewportCommand::Close)),
+            "clicking Minimize button must not emit Close: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_size_tracks_resizes_ignores_minimized_and_transition_frames_and_persists() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stopwatch-pinned-size-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let state_file = temp_dir.join("state.json");
+
+        let mut app = StopwatchApp::from_state(AppState::default(), Some(state_file.clone()));
+        let ctx = egui::Context::default();
+        StopwatchApp::apply_theme(&ctx);
+
+        let run_step = |app: &mut StopwatchApp, size: [f32; 2], minimized: Option<bool>| {
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::from(size),
+                )),
+                ..Default::default()
+            };
+            raw_input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = minimized;
+            ctx.run(raw_input, |ctx| {
+                let _ = app.show_ui(ctx);
+            })
+        };
+
+        // Start unpinned, then pin via toggle_pinned.
+        let _ = run_step(&mut app, UNPINNED_SIZE, None);
+        app.toggle_pinned(&ctx);
+        assert!(app.pinned);
+        assert_eq!(app.pending_pinned_size_frames, 6);
+
+        // Stale unpinned frame size must not overwrite pinned_size.
+        let _ = run_step(&mut app, UNPINNED_SIZE, None);
+        assert_eq!(app.pinned_size, PINNED_DEFAULT_SIZE);
+
+        // Once the window settles at PINNED_DEFAULT_SIZE, transition guard clears.
+        let _ = run_step(&mut app, PINNED_DEFAULT_SIZE, None);
+        assert_eq!(app.pending_pinned_size_frames, 0);
+        assert_eq!(app.pinned_size, PINNED_DEFAULT_SIZE);
+
+        // Resizing in pinned mode updates pinned_size and marks dirty.
+        let _ = run_step(&mut app, [280.0, 170.0], None);
+        assert_eq!(app.pinned_size, [280.0, 170.0]);
+        assert!(app.pinned_size_dirty);
+
+        // Minimized frames (including 0x0) must not overwrite pinned_size.
+        let _ = run_step(&mut app, [0.0, 0.0], Some(true));
+        assert_eq!(app.pinned_size, [280.0, 170.0]);
+
+        // After debounce expires with pointer up, state is persisted to disk.
+        app.last_pinned_resize_at = Some(Instant::now() - Duration::from_secs(1));
+        let _ = run_step(&mut app, [280.0, 170.0], Some(false));
+        assert!(!app.pinned_size_dirty);
+        let saved = state::load_state_from(&state_file).unwrap();
+        assert_eq!(saved.pinned_size, Some([280, 170]));
+
+        // Unpinning and re-pinning restores the resized dimensions.
+        app.toggle_pinned(&ctx);
+        assert!(!app.pinned);
+        app.toggle_pinned(&ctx);
+        let re_pin_output = run_step(&mut app, [280.0, 170.0], None);
+        let re_pin_cmds = &re_pin_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands;
+        assert!(
+            re_pin_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::InnerSize(s) if *s == Vec2::new(280.0, 170.0))),
+            "re-pinning should request saved InnerSize [280, 170]: {re_pin_cmds:?}"
+        );
+
+        let restored = StopwatchApp::from_state(saved, Some(state_file.clone()));
+        assert_eq!(restored.pinned_size, [280.0, 170.0]);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
